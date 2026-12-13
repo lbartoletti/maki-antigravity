@@ -77,6 +77,18 @@ local function cloudcode(method, token, body)
   }, maki.json.encode(body))
 end
 
+local function tier_name(assist)
+  if type(assist) ~= "table" then
+    return nil
+  end
+  for _, key in ipairs({ "paidTier", "currentTier" }) do
+    local tier = assist[key]
+    if type(tier) == "table" and type(tier.name) == "string" and tier.name ~= "" then
+      return tier.name
+    end
+  end
+end
+
 -- The cached access token while it is fresh, otherwise a new one minted from
 -- agy's refresh token. agy's own stored token is never touched.
 local function credentials(slug, renew)
@@ -99,21 +111,27 @@ local function credentials(slug, renew)
     return nil, err
   end
   local project = creds and creds.project
-  if not project then
+  local plan = creds and creds.plan
+  if not project or not plan then
     local assist, assist_err =
       cloudcode("loadCodeAssist", token.access_token, { metadata = { ideType = "ANTIGRAVITY" } })
     if not assist then
-      return nil, assist_err
-    end
-    project = assist.cloudaicompanionProject
-    if type(project) ~= "string" then
-      error("Antigravity reported no project for this account, open agy once to set it up")
+      if not project then
+        return nil, assist_err
+      end
+    else
+      project = project or assist.cloudaicompanionProject
+      if type(project) ~= "string" then
+        error("Antigravity reported no project for this account, open agy once to set it up")
+      end
+      plan = tier_name(assist) or plan
     end
   end
   creds = {
     access = token.access_token,
     expires = os.time() + token.expires_in,
     project = project,
+    plan = plan,
     email = signin.id_token_email,
   }
   local ok, set_err = maki.provider.auth.set(slug, creds)
@@ -167,6 +185,81 @@ local function list_models(ctx)
   return rows
 end
 
+local function usage_label(group_name, bucket)
+  local window = type(bucket.window) == "string" and bucket.window ~= "" and bucket.window
+    or type(bucket.bucketId) == "string" and bucket.bucketId ~= "" and bucket.bucketId
+    or type(bucket.displayName) == "string" and bucket.displayName ~= "" and bucket.displayName
+    or nil
+  if type(group_name) == "string" and group_name ~= "" then
+    return window and (group_name .. " (" .. window .. ")") or group_name
+  end
+  return window
+end
+
+-- Proto3 omits zero-valued floats, so a missing remainingFraction is 0% left.
+local function used_percentage(remaining)
+  local fraction = type(remaining) == "number" and remaining or 0
+  fraction = math.max(0, math.min(1, fraction))
+  return math.floor((1 - fraction) * 100 + 0.5)
+end
+
+local function fetch_usage(ctx)
+  local creds, err = credentials(ctx.slug)
+  if not creds then
+    return nil, err
+  end
+  local summary, summary_err
+  local plan = type(creds.plan) == "string" and creds.plan ~= "" and creds.plan or nil
+  if plan then
+    summary, summary_err = cloudcode("retrieveUserQuotaSummary", creds.access, { project = creds.project })
+  else
+    local results = maki.async.gather({
+      function()
+        local body, call_err = cloudcode("retrieveUserQuotaSummary", creds.access, { project = creds.project })
+        return { body = body, err = call_err }
+      end,
+      function()
+        return cloudcode("loadCodeAssist", creds.access, { metadata = { ideType = "ANTIGRAVITY" } })
+      end,
+    })
+    if not results[1].ok then
+      error(results[1].err)
+    end
+    summary, summary_err = results[1].value.body, results[1].value.err
+    if results[2].ok then
+      plan = tier_name(results[2].value)
+    end
+  end
+  if not summary then
+    return nil, summary_err
+  end
+  local limits = {}
+  local groups = type(summary) == "table" and type(summary.groups) == "table" and summary.groups or {}
+  for _, group in ipairs(groups) do
+    if type(group) == "table" and type(group.buckets) == "table" then
+      for _, bucket in ipairs(group.buckets) do
+        if type(bucket) == "table" then
+          local label = usage_label(group.displayName, bucket)
+          if label then
+            table.insert(limits, {
+              label = label,
+              percentage = used_percentage(bucket.remainingFraction),
+              reset_at = type(bucket.resetTime) == "string" and bucket.resetTime or nil,
+            })
+          end
+        end
+      end
+    end
+  end
+  if #limits == 0 and not plan then
+    return nil
+  end
+  return {
+    plan = plan,
+    limits = limits,
+  }
+end
+
 -- A spent quota answers 429 for hours or days, so retrying only stalls the turn.
 local function map_error(_, status, message)
   if status == 429 and message:find(QUOTA_REACHED, 1, true) then
@@ -201,6 +294,7 @@ maki.provider.register({
   base_url = PROXY_URL,
   auth = auth,
   list_models = list_models,
+  fetch_usage = fetch_usage,
   map_error = map_error,
   login = login,
 })

@@ -2,8 +2,8 @@ min_maki_version = "0.7.0"
 providers = ["antigravity"]
 
 # net reaches the proxy, the Google token endpoint, and Cloud Code Assist for
-# the project and the model list. run reads the agy sign-in from the keyring
-# and starts the proxy.
+# the project, model list, and quota. run reads the agy sign-in from the
+# keyring and starts the proxy.
 [permissions]
 net = true
 run = true
