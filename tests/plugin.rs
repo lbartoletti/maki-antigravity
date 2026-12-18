@@ -7,7 +7,7 @@ use std::thread;
 use maki_agent::tools::ToolRegistry;
 use maki_lua::test_support::runtime;
 use maki_lua::{PluginHost, PluginPermissions, set_allowed_private_hosts};
-use maki_providers::{AgentError, Timeouts, UsageLimit, plugin};
+use maki_providers::{AgentError, Model, RequestOptions, Timeouts, UsageLimit, plugin};
 use maki_storage::StateDir;
 use maki_storage::auth::save_plugin_auth;
 use serde_json::{Value, json};
@@ -21,6 +21,12 @@ const NET_HOSTS: [&str; 3] = [
     "daily-cloudcode-pa.googleapis.com",
 ];
 const UPSTREAM_API_URL: &str = "https://daily-cloudcode-pa.googleapis.com/v1internal:";
+const UPSTREAM_PROXY_URL: &str = "http://127.0.0.1:51123";
+const API_PATH: &str = "/v1internal:";
+const QUOTA_STATUS: u16 = 429;
+const QUOTA_REACHED_MESSAGE: &str = "Individual quota reached. Resets in 3h.";
+const QUOTA_USED_UP_MESSAGE: &str =
+    "Antigravity quota for this model is used up, it resets in 3h. Pick another model with /model.";
 const ACCESS: &str = "access-token";
 const PROJECT: &str = "project-1";
 const PLAN: &str = "Google AI Pro";
@@ -100,7 +106,7 @@ where
     (format!("http://127.0.0.1:{port}/v1internal:"), recorded)
 }
 
-fn prepare_package_with_api_url(root: &Path, api_url: &str) -> PathBuf {
+fn prepare_package_with_urls(root: &Path, api_url: &str, proxy_url: Option<&str>) -> PathBuf {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let pkg_dir = root.join("package");
     std::fs::create_dir_all(pkg_dir.join("plugin")).unwrap();
@@ -117,9 +123,11 @@ fn prepare_package_with_api_url(root: &Path, api_url: &str) -> PathBuf {
     .unwrap();
     let lua = std::fs::read_to_string(manifest_dir.join("plugin/maki_antigravity.lua")).unwrap();
     assert!(lua.contains(UPSTREAM_API_URL));
+    assert!(lua.contains(UPSTREAM_PROXY_URL));
     std::fs::write(
         pkg_dir.join("plugin/maki_antigravity.lua"),
-        lua.replace(UPSTREAM_API_URL, api_url),
+        lua.replace(UPSTREAM_API_URL, api_url)
+            .replace(UPSTREAM_PROXY_URL, proxy_url.unwrap_or(UPSTREAM_PROXY_URL)),
     )
     .unwrap();
     pkg_dir
@@ -127,7 +135,7 @@ fn prepare_package_with_api_url(root: &Path, api_url: &str) -> PathBuf {
 
 /// The provider registry and the environment are global, so every test leans
 /// on nextest running it in a process of its own.
-fn plugin_host_with_api_url(api_url: Option<&str>) -> PluginHost {
+fn plugin_host_with_urls(api_url: Option<&str>, proxy_url: Option<&str>) -> PluginHost {
     let dir = std::env::temp_dir().join(format!("maki-antigravity-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for var in [
@@ -140,7 +148,7 @@ fn plugin_host_with_api_url(api_url: Option<&str>) -> PluginHost {
         unsafe { std::env::set_var(var, &dir) };
     }
     let package_dir = match api_url {
-        Some(url) => prepare_package_with_api_url(&dir, url),
+        Some(url) => prepare_package_with_urls(&dir, url, proxy_url),
         None => Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf(),
     };
     let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
@@ -150,6 +158,10 @@ fn plugin_host_with_api_url(api_url: Option<&str>) -> PluginHost {
         .unwrap();
     plugin::commit_load();
     host
+}
+
+fn plugin_host_with_api_url(api_url: Option<&str>) -> PluginHost {
+    plugin_host_with_urls(api_url, None)
 }
 
 fn plugin_host() -> PluginHost {
@@ -367,5 +379,50 @@ fn fetch_usage_surfaces_upstream_http_errors() {
     match err {
         AgentError::Api { status, .. } => assert_eq!(status, 403),
         other => panic!("expected AgentError::Api with status 403, got {other:?}"),
+    }
+}
+
+/// The quota refusal keeps its 429: maki waits it out when the user turned
+/// `wait_for_quota_reset` on, and the proxy's `x-should-retry: false` stops
+/// any other retry. Only the message is restated.
+#[test]
+fn a_spent_quota_stays_a_429_with_a_message_that_names_the_cure() {
+    let (api_url, _) = spawn_fake_cloudcode(|_| {
+        (
+            QUOTA_STATUS,
+            json!({ "error": { "code": QUOTA_STATUS, "message": QUOTA_REACHED_MESSAGE } }),
+        )
+    });
+    let proxy_url = api_url.trim_end_matches(API_PATH).to_owned();
+    let _host = plugin_host_with_urls(Some(&api_url), Some(&proxy_url));
+    save_cached_creds(json!({
+        "access": ACCESS,
+        "expires": FAR_FUTURE_S,
+        "project": PROJECT,
+    }));
+
+    let provider = plugin::create(SLUG, Timeouts::default()).unwrap();
+    let model = Model::from_spec(&format!("{SLUG}/gemini-test")).unwrap();
+    let (event_tx, _event_rx) = flume::unbounded();
+    let err = runtime()
+        .block_on(provider.stream_message(
+            &model,
+            &[],
+            "",
+            &json!([]),
+            &event_tx,
+            RequestOptions::default(),
+            None,
+        ))
+        .unwrap_err();
+
+    match err {
+        AgentError::Api {
+            status, message, ..
+        } => {
+            assert_eq!(status, QUOTA_STATUS);
+            assert_eq!(message, QUOTA_USED_UP_MESSAGE);
+        }
+        other => panic!("expected the quota 429, got {other:?}"),
     }
 }

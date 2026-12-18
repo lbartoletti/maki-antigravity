@@ -2442,6 +2442,7 @@ dependencies = [
 name = "maki-antigravity"
 version = "0.1.0"
 dependencies = [
+ "flume",
  "maki-agent",
  "maki-lua",
  "maki-providers",

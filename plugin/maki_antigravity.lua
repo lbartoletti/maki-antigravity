@@ -26,7 +26,7 @@ local KEYRING_WAIT_MS = 20000
 local REFRESH_MARGIN_S = 300
 local NOT_SIGNED_IN = "agy is not signed in: run `agy`, sign in, and try again"
 local QUOTA_REACHED = "quota reached"
-local NOT_RETRYABLE = 400
+local QUOTA_STATUS = 429
 
 local function agy_signin()
   for _, argv in ipairs(KEYRING_READS) do
@@ -260,12 +260,14 @@ local function fetch_usage(ctx)
   }
 end
 
--- A spent quota answers 429 for hours or days, so retrying only stalls the turn.
+-- A spent quota answers 429 for hours or days. The proxy marks that 429
+-- `x-should-retry: false`, so maki does not retry it; the status stays 429 so
+-- that a user with `wait_for_quota_reset` on waits for the reset instead.
 local function map_error(_, status, message)
-  if status == 429 and message:find(QUOTA_REACHED, 1, true) then
+  if status == QUOTA_STATUS and message:find(QUOTA_REACHED, 1, true) then
     local resets = message:match("Resets in (%w+)")
     return {
-      status = NOT_RETRYABLE,
+      status = QUOTA_STATUS,
       message = ("Antigravity quota for this model is used up%s. Pick another model with /model."):format(
         resets and (", it resets in " .. resets) or ""
       ),
