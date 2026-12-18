@@ -18,6 +18,10 @@ STREAM = [
     b'data: {"response": {"candidates": [{"content": {"parts": [{"text": "hi"}]}}]}, "traceId": "t"}\n',
     b"\n",
 ]
+RATE_LIMITED_BODY = b'{"error": {"code": 429, "message": "Too many requests", "status": "RESOURCE_EXHAUSTED"}}'
+QUOTA_REACHED_BODY = (
+    b'{"error": {"code": 429, "message": "Individual quota reached. Resets in 3h.", "status": "RESOURCE_EXHAUSTED"}}'
+)
 
 
 class XHighThinkingTest(unittest.TestCase):
@@ -62,7 +66,7 @@ class FakeAntigravity(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.server.received = (self.headers, json.loads(self.rfile.read(int(self.headers["content-length"]))))
-        body = b"".join(STREAM) if self.server.status == 200 else b'{"error": {"message": "quota"}}'
+        body = b"".join(STREAM) if self.server.status == 200 else self.server.error_body
         self.send_response(self.server.status)
         self.send_header("content-length", str(len(body)))
         self.end_headers()
@@ -70,9 +74,10 @@ class FakeAntigravity(http.server.BaseHTTPRequestHandler):
 
 
 class ProxyTest(unittest.TestCase):
-    def post(self, status, model="gemini-pro-orchestrator", payload=PROMPT):
+    def post(self, status, model="gemini-pro-orchestrator", payload=PROMPT, error_body=RATE_LIMITED_BODY):
         upstream = http.server.HTTPServer(("127.0.0.1", 0), FakeAntigravity)
         upstream.status = status
+        upstream.error_body = error_body
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), proxy.Handler)
         for s in (upstream, server):
             threading.Thread(target=s.serve_forever, daemon=True).start()
@@ -103,7 +108,16 @@ class ProxyTest(unittest.TestCase):
             self.post(429)
         with caught.exception as error:
             self.assertEqual(error.code, 429)
-            self.assertEqual(json.loads(error.read()), {"error": {"message": "quota"}})
+            self.assertEqual(error.read(), RATE_LIMITED_BODY)
+            self.assertIsNone(error.headers.get("x-should-retry"), "a rate limit may be retried")
+
+    def test_marks_a_spent_quota_not_retryable(self):
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post(429, error_body=QUOTA_REACHED_BODY)
+        with caught.exception as error:
+            self.assertEqual(error.code, 429)
+            self.assertEqual(error.read(), QUOTA_REACHED_BODY)
+            self.assertEqual(error.headers.get("x-should-retry"), "false")
 
 
 class SslContextTest(unittest.TestCase):

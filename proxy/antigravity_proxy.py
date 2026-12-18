@@ -27,6 +27,9 @@ STREAM_SUFFIX = ":streamGenerateContent"
 XHIGH_SUFFIX = "-xhigh"
 XHIGH_THINKING_LEVEL = 100
 STREAM_TIMEOUT_S = 600
+QUOTA_STATUS = 429
+QUOTA_REACHED = b"quota reached"
+RETRY_REFUSED = (("x-should-retry", "false"),)
 SYSTEM_CA_FILES = ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt")
 
 
@@ -119,7 +122,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 context=SSL_CONTEXT,
             )
         except urllib.error.HTTPError as err:
-            self.send_body(err.code, err.read())
+            body = err.read()
+            # A spent quota refuses the same request until its bucket resets, so
+            # a plain retry cannot help: maki fails the turn at once or, with
+            # `wait_for_quota_reset` on, waits for the reset `fetch_usage` names.
+            spent = err.code == QUOTA_STATUS and QUOTA_REACHED in body
+            self.send_body(err.code, body, RETRY_REFUSED if spent else ())
             return
         except OSError as err:
             self.send_body(502, json.dumps({"error": {"message": "Antigravity unreachable: %s" % err}}).encode())
@@ -133,8 +141,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.write_chunk(unwrap(line))
             self.write_chunk(b"")
 
-    def send_body(self, status, body):
+    def send_body(self, status, body, headers=()):
         self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body)))
         self.end_headers()
